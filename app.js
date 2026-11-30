@@ -251,6 +251,44 @@
   function solo(n, src) { return soloLevel(shifted(n), src, S); }
   function ymd(d) { return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
 
+  // ---------- NWS alerts: banners, bars over the nights they touch, and a tag on each night ----------
+  // Colour family the way weather.gov does it: warning red, watch orange, advisory amber, the rest blue.
+  var ALERT_RANK = { warning: 4, watch: 3, advisory: 2, statement: 1 };
+  function alertKind(ev) { return /warning/i.test(ev) ? "warning" : /watch/i.test(ev) ? "watch" : /advisory/i.test(ev) ? "advisory" : "statement"; }
+  // "Tue 6 pm" / "Tue 6:30 pm" at the barn (off = the location's UTC offset in seconds)
+  function barnClock(ms, off) {
+    var d = new Date(ms + off * 1000), h = d.getUTCHours(), m = d.getUTCMinutes();
+    return DOW[d.getUTCDay()] + " " + (h % 12 || 12) + (m ? ":" + String(m).padStart(2, "0") : "") + (h < 12 ? " am" : " pm");
+  }
+  function activeAlerts(alerts, off) {
+    var now = Date.now(), seen = {};
+    return ((alerts && alerts.features) || []).map(function (f) {
+      var p = f.properties || {};
+      return { event: p.event || "Weather alert", headline: p.headline || "", description: p.description || "",
+               instruction: p.instruction || "", startMs: Date.parse(p.onset || p.effective), endMs: Date.parse(p.ends || p.expires) };
+    }).filter(function (a) {
+      if (isFinite(a.endMs) && a.endMs < now) return false;   // already over
+      var key = a.event + "|" + a.startMs; if (seen[key]) return false; seen[key] = 1; return true;
+    }).map(function (a) {
+      var started = !isFinite(a.startMs) || a.startMs <= now;
+      a.kind = alertKind(a.event);
+      a.when = (started ? "Now" : barnClock(a.startMs, off)) + (isFinite(a.endMs) ? (started ? " until " : " – ") + barnClock(a.endMs, off) : "");
+      if (!isFinite(a.startMs)) a.startMs = now;
+      return a;
+    }).sort(function (x, y) { return x.startMs - y.startMs; });
+  }
+  // A night is 6 pm to 8 am at the barn.
+  function nightWindow(n, off) { var p = n.date.split("-"), s = Date.UTC(+p[0], p[1] - 1, +p[2], 18) - off * 1000; return { startMs: s, endMs: s + 14 * 36e5 }; }
+  function touches(a, w) { return a.startMs < w.endMs && (!isFinite(a.endMs) || a.endMs > w.startMs); }
+  function alertBanner(a) {
+    return '<details class="alert alert-' + a.kind + '"><summary><span class="alert-icon" aria-hidden="true">⚠️</span>' +
+      '<span class="alert-title"><b>' + esc(a.event) + "</b><span>" + esc(a.when) + '</span></span><span class="alert-more">Details</span></summary>' +
+      '<div class="alert-body">' + (a.headline ? '<p class="alert-headline">' + esc(a.headline) + "</p>" : "") +
+      (a.description ? '<p class="alert-text">' + esc(a.description) + "</p>" : "") +
+      (a.instruction ? '<p class="alert-text"><b>What to do:</b> ' + esc(a.instruction) + "</p>" : "") +
+      '<p class="alert-fine">From the National Weather Service. Shown while NWS lists it for this spot.</p></div></details>';
+  }
+
   // ---------- render ----------
   function render(data, nws, alerts) {
     var h = data.hourly, ns = nights(h, nws);
@@ -307,11 +345,8 @@
     }
     $("#call-card").hidden = false;
 
-    var al = (alerts && alerts.features) || [];
-    $("#alerts").innerHTML = al.slice(0, 3).map(function (a) {
-      var p = a.properties;
-      return '<details class="alert"><summary>⚠️ ' + esc(p.event) + "</summary><p>" + esc(p.headline || "") + "</p></details>";
-    }).join("");
+    var off = data.utc_offset_seconds, al = activeAlerts(alerts, off);
+    $("#alerts").innerHTML = al.map(alertBanner).join("");
 
     drawChart(h, n0.hours, nws);
     $("#tonight-chart-wrap").hidden = false;
@@ -324,11 +359,25 @@
       var a = solo(n, "om"), b = solo(n, "nws");
       var srcLine = n.nws ? '<p class="n-src' + (a !== b || n.gap > 5 ? " split" : "") + '">' + (a !== b ? "⚖️ " : "") + "OM " + r(n.om.low) + "° · NWS " + r(n.nws.low) + "°</p>"
                           : '<p class="n-src">Open-Meteo only</p>';
-      return '<div class="night lvl-' + c.level + '"><p class="n-name">' + nightName(n, i) + '</p><p class="n-date">' + shortDate(n.date) + '</p><p class="n-icon">' + Lv.icon +
+      // The most serious alert touching this night: a tinted edge and a small tag.
+      var w = nightWindow(n, off), top = al.filter(function (x) { return touches(x, w); })
+        .sort(function (x, y) { return ALERT_RANK[y.kind] - ALERT_RANK[x.kind]; })[0];
+      var tag = top ? '<p class="n-alert alert-' + top.kind + '">' + esc(top.event) + "</p>" : "";
+      return '<div class="night lvl-' + c.level + (top ? " has-" + top.kind : "") + '"><p class="n-name">' + nightName(n, i) + '</p><p class="n-date">' + shortDate(n.date) + '</p><p class="n-icon">' + Lv.icon +
         '</p><p class="n-call"><button type="button" class="level-link" data-night="' + i + '" aria-label="What is a ' + Lv.name.toLowerCase() + '?">' + Lv.name + ' <span aria-hidden="true">ⓘ</span></button></p><p class="n-temp">' + r(n.low) + "° <small>feels " + r(n.feelLow) + "°</small></p>" +
-        srcLine + '<p class="n-wet">' + wet + "</p></div>";
+        srcLine + '<p class="n-wet">' + wet + "</p>" + tag + "</div>";
     }).join("");
     var wk = ns.slice(0, 7);
+    // A bar per alert across the nights it touches (same 7 columns as the week; wide screens only).
+    var rows = al.map(function (x) {
+      var hit = wk.map(function (n, i) { return touches(x, nightWindow(n, off)) ? i : -1; }).filter(function (i) { return i >= 0; });
+      return hit.length ? { a: x, from: hit[0], to: hit[hit.length - 1] } : null;
+    }).filter(Boolean);
+    $("#alert-bars").style.setProperty("--nights", wk.length);
+    $("#alert-bars").innerHTML = rows.map(function (rw, k) {
+      return '<span class="alert-bar alert-' + rw.a.kind + '" style="grid-column:' + (rw.from + 1) + " / " + (rw.to + 2) + ";grid-row:" + (k + 1) + '">' + esc(rw.a.event) + "</span>";
+    }).join("");
+    $("#alert-bars").hidden = !rows.length;
     $("#week-title").textContent = "The week of nights · " + shortDate(wk[0].date) + "–" + (dateOf(wk[0].date).getMonth() === dateOf(wk[wk.length - 1].date).getMonth() ? dateOf(wk[wk.length - 1].date).getDate() : shortDate(wk[wk.length - 1].date));
     $("#week").hidden = false;
     $("#status").textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) +
