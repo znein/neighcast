@@ -52,9 +52,32 @@ h2 { font-size: 1.3rem; font-weight: 800; }
 .status { color: var(--muted); font-size: .85rem; margin: 10px 0 0; }
 
 .alerts { margin-top: 12px; }
-.alert { background: #fff4e5; border: 1px solid #f0cf9c; border-radius: 12px; padding: 10px 14px; margin-bottom: 8px; }
-.alert summary { font-weight: 800; cursor: pointer; }
-.alert p { margin: 6px 0 0; font-size: .92rem; }
+/* NWS alerts: banners (tap for NWS's text), bars across the nights, and night tags.
+   Colours follow weather.gov: warning red, watch orange, advisory amber, everything else blue. */
+.alert-warning { --a: #d93a30; --a-on: #fff; --a-bg: #fdecea; --a-line: #f0b4ae; --a-ink: #a5231a; }
+.alert-watch { --a: #e57f1c; --a-on: #fff; --a-bg: #fff2e6; --a-line: #f3c79c; --a-ink: #9a4d06; }
+.alert-advisory { --a: #e8a53a; --a-on: #2a1800; --a-bg: #fff7e3; --a-line: #efd59a; --a-ink: #7d5600; }
+.alert-statement { --a: #3a86c8; --a-on: #fff; --a-bg: #e8f2fb; --a-line: #b3d3ef; --a-ink: #1f4f80; }
+.alert { background: var(--a-bg); border: 1px solid var(--a-line); border-radius: 12px; margin-bottom: 8px; }
+.alert summary { display: flex; align-items: center; gap: 12px; padding: 10px 14px; cursor: pointer; list-style: none; min-height: 44px; }
+.alert summary::-webkit-details-marker { display: none; }
+.alert-icon { flex-shrink: 0; width: 34px; height: 34px; border-radius: 10px; background: var(--a); display: flex; align-items: center; justify-content: center; font-size: 1.05rem; }
+.alert-title { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.alert-title b { color: var(--a-ink); }
+.alert-title span { font-size: .85rem; color: var(--muted); }
+.alert-more { font-size: .8rem; color: var(--muted); }
+.alert-body { padding: 0 14px 12px 60px; font-size: .92rem; }
+.alert-body p { margin: 0 0 8px; }
+.alert-text { white-space: pre-line; }
+.alert-fine { font-size: .78rem; color: var(--muted); }
+.alert-bars { display: grid; grid-template-columns: repeat(var(--nights, 7), minmax(0, 1fr)); column-gap: 10px; row-gap: 4px; margin-bottom: 6px; }
+.alert-bars[hidden] { display: none; }
+.alert-bar { height: 22px; border-radius: 6px; background: var(--a); color: var(--a-on); font-size: .7rem; font-weight: 700; display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 8px; }
+.night.has-warning { box-shadow: inset 0 0 0 2px #d93a30; } .night.has-watch { box-shadow: inset 0 0 0 2px #e57f1c; }
+.night.has-advisory { box-shadow: inset 0 0 0 2px #e8a53a; } .night.has-statement { box-shadow: inset 0 0 0 2px #3a86c8; }
+.n-alert { display: inline-block; margin-top: 6px !important; font-size: .68rem; font-weight: 700; line-height: 1.3; color: var(--a-ink); background: var(--a-bg); border: 1px solid var(--a-line); border-radius: 999px; padding: 1px 8px; }
+/* The bars only line up when the week is one row of 7. */
+@media (max-width: 880px) { .alert-bars { display: none !important; } .alert-body { padding-left: 14px; } }
 
 .panel { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); padding: 20px 22px; margin: 20px 0; }
 .panel.note { background: transparent; box-shadow: none; padding: 8px 0; }
