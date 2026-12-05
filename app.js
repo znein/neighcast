@@ -128,10 +128,11 @@
       return r.json();
     });
   }
+  // past_days=1: after midnight the night that began at 6 pm yesterday is still "tonight", so it must be in the data.
   function forecastURL(lat, lon) {
     return "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon +
       "&hourly=temperature_2m,precipitation_probability,precipitation,snowfall,wind_speed_10m,wind_gusts_10m" +
-      "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=auto&forecast_days=8";
+      "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=auto&past_days=1&forecast_days=8";
   }
   // NWS: grid point lookup, then its hourly forecast (about 6.5 days). Returns null if unavailable.
   function nwsHourly(lat, lon) {
@@ -251,6 +252,114 @@
   function solo(n, src) { return soloLevel(shifted(n), src, S); }
   function ymd(d) { return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
 
+  // ---------- NWS alerts: banners, bars over the nights they touch, and a tag on each night ----------
+  // Colour family the way weather.gov does it: warning red, watch orange, advisory amber, the rest blue.
+  var ALERT_RANK = { warning: 4, watch: 3, advisory: 2, statement: 1 };
+  function alertKind(ev) { return /warning/i.test(ev) ? "warning" : /watch/i.test(ev) ? "watch" : /advisory/i.test(ev) ? "advisory" : "statement"; }
+  // "Tue 6 pm" / "Tue 6:30 pm" at the barn (off = the location's UTC offset in seconds)
+  function barnClock(ms, off) {
+    var d = new Date(ms + off * 1000), h = d.getUTCHours(), m = d.getUTCMinutes();
+    return DOW[d.getUTCDay()] + " " + (h % 12 || 12) + (m ? ":" + String(m).padStart(2, "0") : "") + (h < 12 ? " am" : " pm");
+  }
+  function activeAlerts(alerts, off) {
+    var now = Date.now(), seen = {};
+    return ((alerts && alerts.features) || []).map(function (f) {
+      var p = f.properties || {};
+      return { event: p.event || "Weather alert", headline: p.headline || "", description: p.description || "",
+               instruction: p.instruction || "", startMs: Date.parse(p.onset || p.effective), endMs: Date.parse(p.ends || p.expires) };
+    }).filter(function (a) {
+      if (isFinite(a.endMs) && a.endMs < now) return false;   // already over
+      var key = a.event + "|" + a.startMs; if (seen[key]) return false; seen[key] = 1; return true;
+    }).map(function (a) {
+      var started = !isFinite(a.startMs) || a.startMs <= now;
+      a.kind = alertKind(a.event);
+      a.when = (started ? "Now" : barnClock(a.startMs, off)) + (isFinite(a.endMs) ? (started ? " until " : " – ") + barnClock(a.endMs, off) : "");
+      if (!isFinite(a.startMs)) a.startMs = now;
+      return a;
+    }).sort(function (x, y) { return x.startMs - y.startMs; });
+  }
+  // A night is 6 pm to 8 am at the barn.
+  function nightWindow(n, off) { var p = n.date.split("-"), s = Date.UTC(+p[0], p[1] - 1, +p[2], 18) - off * 1000; return { startMs: s, endMs: s + 14 * 36e5 }; }
+  function touches(a, w) { return a.startMs < w.endMs && (!isFinite(a.endMs) || a.endMs > w.startMs); }
+  function alertBanner(a) {
+    return '<details class="alert alert-' + a.kind + '"><summary><span class="alert-icon" aria-hidden="true">⚠️</span>' +
+      '<span class="alert-title"><b>' + esc(a.event) + "</b><span>" + esc(a.when) + '</span></span><span class="alert-more">Details</span></summary>' +
+      '<div class="alert-body">' + (a.headline ? '<p class="alert-headline">' + esc(a.headline) + "</p>" : "") +
+      (a.description ? '<p class="alert-text">' + esc(a.description) + "</p>" : "") +
+      (a.instruction ? '<p class="alert-text"><b>What to do:</b> ' + esc(a.instruction) + "</p>" : "") +
+      '<p class="alert-fine">From the National Weather Service. Shown while NWS lists it for this spot.</p></div></details>';
+  }
+
+  // ---------- when Open-Meteo doesn't answer ----------
+  // Open-Meteo sometimes refuses a request for a moment, so ask once more after 2 seconds. If it still
+  // fails, build its hourly arrays from the NWS grid (temperature, wind, gusts, chance, rain and snow
+  // spread over their hours), so the blanket call comes from the National Weather Service alone.
+  // Each try gets 12 seconds; one that times out isn't repeated, so a hung Open-Meteo can't hold the page.
+  function getJSONTimed(url) {
+    var ctl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function () { ctl.abort(); }, 12000) : null;
+    return fetch(url, { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined }).then(function (r) {
+      if (!r.ok) throw new Error(url.split("?")[0].replace("https://", "") + " answered " + r.status);
+      return r.json();
+    }, function (e) {
+      throw new Error(e && e.name === "AbortError" ? "Open-Meteo took too long" : "Open-Meteo couldn't be reached");
+    }).then(function (v) { clearTimeout(timer); return v; }, function (e) { clearTimeout(timer); throw e; });
+  }
+  function getJSONRetry(url) {
+    return getJSONTimed(url).catch(function (e) {
+      if (/took too long/.test(e.message)) throw e;
+      return new Promise(function (ok) { setTimeout(ok, 2000); }).then(function () { return getJSONTimed(url); });
+    });
+  }
+  function zoneOffset(tz) {  // "America/New_York" -> seconds from UTC right now
+    try {
+      var m = /GMT([+-])(\d\d):(\d\d)/.exec(new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "longOffset" }).format(new Date()));
+      if (m) return (m[1] === "-" ? -1 : 1) * (+m[2] * 3600 + +m[3] * 60);
+    } catch (e) { /* old browser: use this device's zone */ }
+    return -new Date().getTimezoneOffset() * 60;
+  }
+  function gridHours(prop, conv, spread) {  // NWS grid values -> { utc hour ms: value }
+    var out = {};
+    ((prop || {}).values || []).forEach(function (v) {
+      if (v.value == null) return;
+      var x = v.validTime.split("/"), m = /P(?:(\d+)D)?(?:T(?:(\d+)H)?)?/.exec(x[1] || "");
+      var n = m ? Math.max(1, (+m[1] || 0) * 24 + (+m[2] || 0)) : 1, start = Date.parse(x[0]);
+      var val = conv(v.value, prop.uom || "") / (spread ? n : 1);
+      for (var k = 0; k < n; k++) out[start + k * 36e5] = val;
+    });
+    return out;
+  }
+  function toF(v, u) { return /degC/.test(u) ? v * 9 / 5 + 32 : v; }
+  function toMph(v, u) { return /km_h/.test(u) ? v * 0.621371 : v; }
+  function toIn(v, u) { return /mm$/.test(u) ? v / 25.4 : v; }
+  function same(v) { return v; }
+  function nwsAsOpenMeteo(lat, lon) {
+    var tz = null;
+    return getJSON("https://api.weather.gov/points/" + lat + "," + lon).then(function (p) {
+      tz = p.properties.timeZone;
+      return getJSON(p.properties.forecastGridData);
+    }).then(function (g) {
+      var P = g.properties, off = zoneOffset(tz);
+      var temp = gridHours(P.temperature, toF), wind = gridHours(P.windSpeed, toMph), gust = gridHours(P.windGust, toMph);
+      var pop = gridHours(P.probabilityOfPrecipitation, same), rain = gridHours(P.quantitativePrecipitation, toIn, true);
+      var snow = gridHours(P.snowfallAmount, toIn, true);
+      var keys = Object.keys(temp).map(Number).sort(function (a, b) { return a - b; });
+      var h = { time: [], temperature_2m: [], wind_speed_10m: [], wind_gusts_10m: [], precipitation_probability: [], precipitation: [], snowfall: [] };
+      for (var ms = keys[0]; keys.length && ms <= keys[keys.length - 1]; ms += 36e5) {
+        if (temp[ms] == null) break;  // keep the hours back to back, as nights() expects
+        h.time.push(new Date(ms + off * 1000).toISOString().slice(0, 16));
+        h.temperature_2m.push(temp[ms]);
+        h.wind_speed_10m.push(wind[ms] || 0);
+        h.wind_gusts_10m.push(gust[ms] != null ? gust[ms] : (wind[ms] || 0));
+        h.precipitation_probability.push(pop[ms] || 0);
+        h.precipitation.push(rain[ms] || 0);
+        h.snowfall.push(snow[ms] || 0);
+      }
+      if (h.time.length < 24) throw new Error("the NWS forecast was too short");
+      return { hourly: h, utc_offset_seconds: off, from_nws: true };
+    });
+  }
+
   // ---------- render ----------
   function render(data, nws, alerts) {
     var h = data.hourly, ns = nights(h, nws);
@@ -281,7 +390,11 @@
 
     // Source agreement
     var src = $("#call-sources"), lo = solo(n0, "om"), ln = solo(n0, "nws");
-    if (!n0.nws) {
+    if (data.from_nws) {
+      src.className = "call-sources warn";
+      src.innerHTML = "<b>National Weather Service only.</b> Open-Meteo didn't load, so tonight's call uses the NWS forecast alone. " +
+        '<button type="button" class="level-link inline" id="call-retry">Try again</button>';
+    } else if (!n0.nws) {
       src.className = "call-sources warn";
       src.innerHTML = "Only Open-Meteo tonight – the National Weather Service forecast " + (nws ? "doesn't reach this night yet" : "didn't load") + ".";
     } else if (lo !== ln) {
@@ -307,11 +420,8 @@
     }
     $("#call-card").hidden = false;
 
-    var al = (alerts && alerts.features) || [];
-    $("#alerts").innerHTML = al.slice(0, 3).map(function (a) {
-      var p = a.properties;
-      return '<details class="alert"><summary>⚠️ ' + esc(p.event) + "</summary><p>" + esc(p.headline || "") + "</p></details>";
-    }).join("");
+    var off = data.utc_offset_seconds, al = activeAlerts(alerts, off);
+    $("#alerts").innerHTML = al.map(alertBanner).join("");
 
     drawChart(h, n0.hours, nws);
     $("#tonight-chart-wrap").hidden = false;
@@ -324,15 +434,30 @@
       var a = solo(n, "om"), b = solo(n, "nws");
       var srcLine = n.nws ? '<p class="n-src' + (a !== b || n.gap > 5 ? " split" : "") + '">' + (a !== b ? "⚖️ " : "") + "OM " + r(n.om.low) + "° · NWS " + r(n.nws.low) + "°</p>"
                           : '<p class="n-src">Open-Meteo only</p>';
-      return '<div class="night lvl-' + c.level + '"><p class="n-name">' + nightName(n, i) + '</p><p class="n-date">' + shortDate(n.date) + '</p><p class="n-icon">' + Lv.icon +
+      // The most serious alert touching this night: a tinted edge and a small tag.
+      var w = nightWindow(n, off), top = al.filter(function (x) { return touches(x, w); })
+        .sort(function (x, y) { return ALERT_RANK[y.kind] - ALERT_RANK[x.kind]; })[0];
+      var tag = top ? '<p class="n-alert alert-' + top.kind + '">' + esc(top.event) + "</p>" : "";
+      return '<div class="night lvl-' + c.level + (top ? " has-" + top.kind : "") + '"><p class="n-name">' + nightName(n, i) + '</p><p class="n-date">' + shortDate(n.date) + '</p><p class="n-icon">' + Lv.icon +
         '</p><p class="n-call"><button type="button" class="level-link" data-night="' + i + '" aria-label="What is a ' + Lv.name.toLowerCase() + '?">' + Lv.name + ' <span aria-hidden="true">ⓘ</span></button></p><p class="n-temp">' + r(n.low) + "° <small>feels " + r(n.feelLow) + "°</small></p>" +
-        srcLine + '<p class="n-wet">' + wet + "</p></div>";
+        srcLine + '<p class="n-wet">' + wet + "</p>" + tag + "</div>";
     }).join("");
     var wk = ns.slice(0, 7);
+    // A bar per alert across the nights it touches (same 7 columns as the week; wide screens only).
+    var rows = al.map(function (x) {
+      var hit = wk.map(function (n, i) { return touches(x, nightWindow(n, off)) ? i : -1; }).filter(function (i) { return i >= 0; });
+      return hit.length ? { a: x, from: hit[0], to: hit[hit.length - 1] } : null;
+    }).filter(Boolean);
+    $("#alert-bars").style.setProperty("--nights", wk.length);
+    $("#alert-bars").innerHTML = rows.map(function (rw, k) {
+      return '<span class="alert-bar alert-' + rw.a.kind + '" style="grid-column:' + (rw.from + 1) + " / " + (rw.to + 2) + ";grid-row:" + (k + 1) + '">' + esc(rw.a.event) + "</span>";
+    }).join("");
+    $("#alert-bars").hidden = !rows.length;
     $("#week-title").textContent = "The week of nights · " + shortDate(wk[0].date) + "–" + (dateOf(wk[0].date).getMonth() === dateOf(wk[wk.length - 1].date).getMonth() ? dateOf(wk[wk.length - 1].date).getDate() : shortDate(wk[wk.length - 1].date));
     $("#week").hidden = false;
     $("#status").textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) +
-      (nws ? " from Open-Meteo and the National Weather Service." : ". The National Weather Service didn't answer, so this is Open-Meteo only.");
+      (data.from_nws ? " from the National Weather Service. Open-Meteo didn't answer, so this is NWS only."
+        : nws ? " from Open-Meteo and the National Weather Service." : ". The National Weather Service didn't answer, so this is Open-Meteo only.");
   }
 
   function drawChart(h, idx, nws) {
@@ -372,8 +497,14 @@
     var lat = (+S.lat).toFixed(4), lon = (+S.lon).toFixed(4);
     var alerts = getJSON("https://api.weather.gov/alerts/active?point=" + lat + "," + lon).catch(function () { return null; });
     var nws = nwsHourly(lat, lon);
-    getJSON(forecastURL(lat, lon)).then(function (data) {
-      return Promise.all([nws, alerts]).then(function (res) { render(data, res[0], res[1]); });
+    getJSONRetry(forecastURL(lat, lon)).catch(function (e) {
+      return nwsAsOpenMeteo(lat, lon).catch(function () { throw e; });  // both failed: report Open-Meteo's error
+    }).then(function (data) {
+      return Promise.all([nws, alerts]).then(function (res) {
+        render(data, data.from_nws ? null : res[0], res[1]);
+        var retry = $("#call-retry");
+        if (retry) retry.addEventListener("click", load);
+      });
     }).catch(function (e) {
       $("#status").textContent = "Couldn't get the forecast right now (" + e.message + "). Try again in a minute.";
     });
