@@ -403,7 +403,7 @@
     } else if (lo !== ln) {
       src.className = "call-sources warn";
       src.innerHTML = "⚖️ <b>The forecasts disagree.</b> Open-Meteo says " + LEVELS[lo].name.toLowerCase() + ", the NWS says " + LEVELS[ln].name.toLowerCase() +
-        ". Neighcast goes with the colder one. Worth a look again this evening.";
+        ".<br>Neighcast goes with the colder one. Worth a look again this evening.";
     } else if (n0.gap > 5) {
       src.className = "call-sources warn";
       src.innerHTML = "⚖️ The forecasts are " + r(n0.gap) + "° apart on the coldest feels-like, but both point to the same blanket.";
